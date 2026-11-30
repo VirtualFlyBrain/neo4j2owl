@@ -1,6 +1,14 @@
 package ebi.spot.neo4j2owl.exporter;
 
-import java.io.ByteArrayOutputStream;
+import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.Reader;
 import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -80,11 +88,9 @@ public class N2OExportService {
 			for (String rel_qsl : getRelations(OWLObjectProperty.class)) {
 				addRelation(o, rel_qsl);
 			}
-			ByteArrayOutputStream os = new ByteArrayOutputStream(); // new FileOutputStream(new File(fileName))
-			man.saveOntology(o, new RDFXMLDocumentFormat(), os);
 			qsls_with_no_matching_properties.forEach(logger::log);
 //			String osString = os.toString(java.nio.charset.StandardCharsets.UTF_16.name());
-			List<String> ontologyChunks = createArrayChunks(os.toByteArray());
+			List<String> ontologyChunks = saveOntologyInChunks(man, o);
 			returnValue.setOntology(ontologyChunks);
 			returnValue.setLog(o.getLogicalAxiomCount() + "");
 		} catch (Exception e) {
@@ -107,10 +113,8 @@ public class N2OExportService {
 			addAnnotationProperties(o);
 			addEntities(o, skip, limit);
 			addAnnotations(o);
-			ByteArrayOutputStream os = new ByteArrayOutputStream(); // new FileOutputStream(new File(fileName))
-			man.saveOntology(o, new RDFXMLDocumentFormat(), os);
 			qsls_with_no_matching_properties.forEach(logger::log);
-			List<String> ontologyChunks = createArrayChunks(os.toByteArray());
+			List<String> ontologyChunks = saveOntologyInChunks(man, o);
 			returnValue.setOntology(ontologyChunks);
 			returnValue.setLog(o.getLogicalAxiomCount() + "");
 		} catch (Exception e) {
@@ -145,14 +149,14 @@ public class N2OExportService {
 			if (relationType == null || relationType.isEmpty() || relationType.equals(OBJECT_PROPERTY)) {
 				Set<String> objRelations = getRelations(OWLObjectProperty.class);
 				List<Set<String>> chunks = splitSet(objRelations, chunkCount);
-				for (String rel_qsl : chunks.get(currentChunk)) {
-					addRelation(o, rel_qsl);
+				if (currentChunk >= 0 && currentChunk < chunks.size()) {
+					for (String rel_qsl : chunks.get(currentChunk)) {
+						addRelation(o, rel_qsl);
+					}
 				}
 			}
-			ByteArrayOutputStream os = new ByteArrayOutputStream(); // new FileOutputStream(new File(fileName))
-			man.saveOntology(o, new RDFXMLDocumentFormat(), os);
 			qsls_with_no_matching_properties.forEach(logger::log);
-			List<String> ontologyChunks = createArrayChunks(os.toByteArray());
+			List<String> ontologyChunks = saveOntologyInChunks(man, o);
 			returnValue.setOntology(ontologyChunks);
 			returnValue.setLog(o.getLogicalAxiomCount() + "");
 		} catch (Exception e) {
@@ -460,58 +464,79 @@ public class N2OExportService {
 	}
 
 	/**
-	 * Ontology size can be bigger than max size of String. Chunks ontology into
-	 * sub-strings and represents ontology as multiple strings.
-	 * 
-	 * @param byteArray ontology in byte array representation.
-	 * @return ontology sub-string chunks
+	 * Serialises the ontology as RDF/XML to a temporary file and reads it back in pieces of at most
+	 * CHUNK_CHARS characters. The ontology used to be written to a ByteArrayOutputStream, which cannot hold more
+	 * than 2 GB however large the heap is: one relationship type over that size (VFB in_register_with,
+	 * 2026-11-30) failed with a bare java.lang.OutOfMemoryError. The file is read as UTF-8 text, so a piece never
+	 * ends inside a multi-byte character or between the two halves of a surrogate pair.
 	 */
-	private List<String> createArrayChunks(byte[] byteArray) {
-		int chunkSize = 500000000;
-		int start = 0;
+	private static final int CHUNK_CHARS = 250000000;
+
+	private List<String> saveOntologyInChunks(OWLOntologyManager man, OWLOntology o) throws Exception {
+		File tmp = File.createTempFile("neo4j2owl-export-", ".owl");
+		try {
+			try (OutputStream os = new BufferedOutputStream(new FileOutputStream(tmp), 1 << 20)) {
+				man.saveOntology(o, new RDFXMLDocumentFormat(), os);
+			}
+			return readChunks(tmp, CHUNK_CHARS);
+		} finally {
+			if (!tmp.delete()) {
+				tmp.deleteOnExit();
+			}
+		}
+	}
+
+	static List<String> readChunks(File file, int chunkChars) throws IOException {
 		List<String> chunks = new ArrayList<>();
-		while (start < byteArray.length) {
-			int exclusive_end = safeAdd(start, chunkSize, byteArray.length);
-			byte[] chunk = Arrays.copyOfRange(byteArray, start, exclusive_end);
-			String string = new String(chunk, java.nio.charset.StandardCharsets.UTF_8);
-			chunks.add(string);
-			start = safeAdd(start, chunkSize, byteArray.length);
+		char[] buffer = new char[(int) Math.min((long) chunkChars, Math.max(2L, file.length() + 1))];
+		try (Reader in = new BufferedReader(
+				new InputStreamReader(new FileInputStream(file), java.nio.charset.StandardCharsets.UTF_8), 1 << 20)) {
+			int filled = 0;
+			while (true) {
+				int read = in.read(buffer, filled, buffer.length - filled);
+				if (read > 0) {
+					filled += read;
+				}
+				if (read < 0 || filled == buffer.length) {
+					int end = filled;
+					// keep a trailing high surrogate for the next piece, so each piece is valid on its own
+					if (read >= 0 && end > 1 && Character.isHighSurrogate(buffer[end - 1])) {
+						end--;
+					}
+					if (end > 0) {
+						chunks.add(new String(buffer, 0, end));
+					}
+					System.arraycopy(buffer, end, buffer, 0, filled - end);
+					filled -= end;
+					if (read < 0) {
+						if (filled > 0) {
+							chunks.add(new String(buffer, 0, filled));
+						}
+						break;
+					}
+				}
+			}
 		}
 		return chunks;
 	}
 
 	/**
-	 * Safe addition operation to prevent integer overflow via limiting addition
-	 * result with a max value.
-	 *
-	 * @param number    base number
-	 * @param increment value to increment base
-	 * @param maxValue  maximum allowed value to return on integer overflow
-	 * @return
-	 */
-	private int safeAdd(int number, int increment, int maxValue) {
-		int test = number + increment;
-		// test < number on integer overflow
-		return (test < number || test > maxValue) ? maxValue : test;
-	}
-	
-
-	/**
-	 * Splits given set into given number of chunks.
-	 * @param set to split
-	 * @param numChunks number of chunks
-	 * @return List of subsets
+	 * Splits the given set into exactly numChunks chunks of near-equal size (some empty when the set is smaller
+	 * than numChunks), in sorted order so that a chunk holds the same elements from one call to the next. It used
+	 * to return ceil(size / numChunks)-sized chunks in hash order, which gives fewer than numChunks chunks for
+	 * most sizes: with 253 object properties and 50 chunks there were only 43, and asking for chunk 43 to 49 threw
+	 * IndexOutOfBoundsException.
 	 */
 	public static <T> List<Set<T>> splitSet(Set<T> set, int numChunks) {
 		List<Set<T>> chunks = new ArrayList<>();
 		List<T> list = new ArrayList<>(set);
-		int chunkSize = (int) Math.ceil((double) list.size() / numChunks);
-
-		for (int i = 0; i < list.size(); i += chunkSize) {
-			int end = Math.min(list.size(), i + chunkSize);
-			chunks.add(new HashSet<>(list.subList(i, end)));
+		list.sort((a, b) -> String.valueOf(a).compareTo(String.valueOf(b)));
+		int n = Math.max(1, numChunks);
+		for (int i = 0; i < n; i++) {
+			int start = (int) ((long) i * list.size() / n);
+			int end = (int) ((long) (i + 1) * list.size() / n);
+			chunks.add(new HashSet<>(list.subList(start, end)));
 		}
-
 		return chunks;
 	}
 
